@@ -1,4 +1,5 @@
 import type {Ctx} from './api-context';
+import {log} from './logger';
 import {cleanIneEvidence,evaluateIne,INE_ANALYSIS_VERSION,INE_ENGINE_VERSION,type IneAnalysis} from './ine-analysis';
 
 function conflict(message:string):never{throw Object.assign(Error(message),{status:409})}
@@ -6,7 +7,7 @@ function conflict(message:string):never{throw Object.assign(Error(message),{stat
 export async function decideProvider(x:Pick<Ctx,'db'|'user'|'id'>,input:{id:string;decision:'approve'|'reject'|'analysis';reason?:string;document?:string;runId?:string;evidence?:unknown;job?:{id:string;lease:string;generation:number}}){
  const evidence=input.decision==='analysis'?cleanIneEvidence(input.evidence):undefined;
  const session=x.db.client.startSession();
- try{return await session.withTransaction(async()=>{
+ try{const result=await session.withTransaction(async()=>{
   const providers=x.db.collection<any>('providers'),users=x.db.collection<any>('users');
   const person=await users.findOne({id:input.id},{session});
   if(!person)throw Object.assign(Error('Usuario no encontrado.'),{status:404});
@@ -40,5 +41,8 @@ export async function decideProvider(x:Pick<Ctx,'db'|'user'|'id'>,input:{id:stri
   const action=approved?'provider.approve':rejected?'provider.reject':'provider.analysis-review';
   await x.db.collection('audit_log').insertOne({id:x.id(),at:new Date().toISOString(),actor:x.user.id,actor_name:x.user.name,action,target:person.id,target_name:person.name,detail:analysis?`Análisis ${INE_ANALYSIS_VERSION}: ${approved?'aprobación automática':'requiere revisión'}.`:input.reason||null},{session});
   return {approved,analysis};
- },{readConcern:{level:'snapshot'},writeConcern:{w:'majority'}})}finally{await session.endSession()}
+ },{readConcern:{level:'snapshot'},writeConcern:{w:'majority'}});
+ log.info('revisión de proveedor completada',{providerId:input.id,actorId:x.user.id,decision:input.decision,approved:result?.approved,jobId:input.job?.id});
+ return result;
+ }finally{await session.endSession()}
 }

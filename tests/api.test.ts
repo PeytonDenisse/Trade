@@ -1,4 +1,4 @@
-import {test} from 'node:test';
+import {test,type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {MongoClient} from 'mongodb';
 import {MongoMemoryReplSet} from 'mongodb-memory-server';
@@ -13,6 +13,12 @@ import {identityKeys,INE_ANALYSIS_VERSION} from '../lib/ine-analysis';
 import {processProviderReview} from '../lib/provider-review-jobs';
 async function fixture(){const server=await MongoMemoryReplSet.create({replSet:{count:1},instanceOpts:[{launchTimeout:30000}]});const client=await MongoClient.connect(server.getUri());const db=client.db('trade-test');await ensureCollections(db);return {db,env:{MONGO:db,MONGODB_FILES:'true'},close:async()=>{await client.close();await server.stop()}}}
 const records:any[]=[];
+function captureLogs(t:TestContext){
+ const events:any[]=[];const original=console.log;
+ t.mock.method(console,'log',(line:any)=>{let entry;try{entry=JSON.parse(line)}catch{}if(entry?.service==='trade')events.push(entry);else original(line)});
+ return events;
+}
+
 async function request(env:any,path:string,data?:any,cookie='',expected=200,extra:any={}){const headers:any={...extra};if(cookie)headers.cookie=cookie;let body:any;if(data instanceof FormData)body=data;else if(data!==undefined){body=JSON.stringify(data);headers['content-type']='application/json'}const r=await handle(new Request('https://trade.test/api/'+path,{method:data===undefined?'GET':'POST',headers,body}),env);const result=await r.json();assert.equal(r.status,expected,`${path}: ${JSON.stringify(result)}`);return {data:result as any,cookie:r.headers.get('set-cookie')?.split(';')[0]||cookie}}
 const credentials=(name:string)=>({name,email:name+'@example.test',password:'Test-password-unique-42'});
 const png=readFileSync('public/demo-assets/antes.png');
@@ -124,7 +130,8 @@ test('Revisión automática: permisos, evidencia, idempotencia, carreras y trans
  assert.equal(await db.collection('audit_log').countDocuments({target:raced.id,action:'provider.approve'}),1);
  const rollback=await applicant('proveedor-rollback','GOML900101HDFRRL09');
  await db.command({collMod:'audit_log',validator:{$jsonSchema:{bsonType:'object',required:['forced_failure']}}});
- await request(env,'approve',{id:rollback.id},admin.cookie,400);
+ // A failed database transaction is an internal error, not invalid user input.
+ await request(env,'approve',{id:rollback.id},admin.cookie,500);
  assert.equal((await db.collection('providers').findOne({id:rollback.id}))?.status,'Pendiente');
  assert.equal((await db.collection('users').findOne({id:rollback.id}))?.role,'cliente');
  assert.equal(await db.collection('audit_log').countDocuments({target:rollback.id}),0);
@@ -226,6 +233,7 @@ test('Presentación: imágenes recuperables, casos coherentes y datos ajenos con
  ok('Presentación','Casos preparados con imágenes, permisos, roles y restablecimiento sin borrar solicitudes ajenas');
 });
 test('Flujo integrado completo de 20 historias y permisos',async(t)=>{const {db,env,close}=await fixture();t.after(close);
+ const events=captureLogs(t);Object.assign(env,{LOG_LEVEL:'debug'});
  await request(env,'requests',undefined,'',401);
  const client=await request(env,'register',credentials('ana'));ok('HU-01','Registro de cuenta con nombre, correo y contraseña');await request(env,'register',credentials('ana'),'',409);await request(env,'register',{...credentials('short'),password:'abc'},'',400);await request(env,'login',{...credentials('ana'),password:'wrong'},'',401);
  const login=await request(env,'login',credentials('ana'));assert.equal((await request(env,'me',undefined,login.cookie)).data.user.name,'ana');ok('HU-02','Acceso válido y rechazo de contraseña incorrecta');
@@ -291,6 +299,11 @@ test('Flujo integrado completo de 20 historias y permisos',async(t)=>{const {db,
  await request(env,'account-active',{id:otherId,active:false},worker.cookie,403);await request(env,'account-active',{id:adminId,active:false},admin.cookie,403);await request(env,'provider-active',{id:otherId,active:false},admin.cookie,409);await request(env,'account-active',{id:otherId,active:'no'},admin.cookie,400);
  await request(env,'account-active',{id:otherId,active:false},admin.cookie);assert.equal((await request(env,'me',undefined,otherLogin.cookie)).data.user,null);assert.equal((await request(env,'users',undefined,admin.cookie)).data.find((p:any)=>p.id===otherId).active,false);await request(env,'account-active',{id:otherId,active:true},admin.cookie);await request(env,'login',credentials('other'));
  await request(env,'provider-active',{id:workerId,active:false},admin.cookie);assert.ok(!(await request(env,'providers')).data.some((p:any)=>p.id===workerId));assert.equal((await request(env,'users',undefined,admin.cookie)).data.find((p:any)=>p.id===workerId).provider_active,false);await request(env,'provider-active',{id:workerId,active:true},admin.cookie);assert.ok((await request(env,'providers')).data.some((p:any)=>p.id===workerId));ok('Administración','Administración desactiva y reactiva cuentas y proveedores; nunca otra cuenta de administración');
+
+ for(const message of ['cuenta registrada','login fallido','login exitoso','archivo almacenado','solicitud creada','cotización enviada','cotización aceptada','servicio terminado','servicio completado','reseña guardada','revisión de proveedor completada','request iniciado','consulta de base de datos completada'])assert.ok(events.some(e=>e.msg===message),message);
+ const quoteEvent=events.find(e=>e.msg==='cotización enviada'&&e.amount===850);assert.equal(quoteEvent.currency,'MXN');assert.ok(quoteEvent.serviceRequestId);assert.ok(quoteEvent.quoteId);assert.ok(quoteEvent.userId);assert.ok(quoteEvent.requestId);
+ assert.ok(events.some(e=>e.msg==='login fallido'&&e.code==='INVALID_CREDENTIALS'));
+ const logs=JSON.stringify(events);for(const secret of [credentials('ana').password,credentials('ana').email,identity.curp,client.cookie.split('=')[1]])assert.ok(!logs.includes(secret),'No secretos en logs');
  console.log('TRADE_TEST_REPORT='+JSON.stringify(records));});
 test('Cuenta: ajustes, contraseña, desactivación y recuperación',async(t)=>{const {db,env,close}=await fixture();t.after(close);
  const ana=await request(env,'register',credentials('ana'));const admin=await request(env,'register',credentials('jefa'));await db.collection('users').updateOne({email:'jefa@example.test'},{$set:{role:'admin'}});

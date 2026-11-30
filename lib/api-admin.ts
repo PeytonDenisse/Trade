@@ -1,4 +1,5 @@
 import {required} from './rules';
+import {log} from './logger';
 import {decideProvider} from './provider-decision';
 import type {Ctx} from './api-context';
 import {tradeNames} from './trades-db';
@@ -11,6 +12,7 @@ const since=(days:number)=>new Date(Date.now()-days*86400000).toISOString();
 
 export async function audit(x:Ctx,action:string,target?:{id:string;name?:string}|null,detail?:string|null){
  await x.c('audit_log').insertOne({id:x.id(),at:new Date().toISOString(),actor:x.user.id,actor_name:x.user.name,action,target:target?.id??null,target_name:target?.name??null,detail:detail??null});
+ log.info('acción administrativa',{action,targetId:target?.id});
 }
 
 function admin(x:Ctx){x.auth();if(x.user.role!=='admin')x.fail('Acceso reservado a administración.',403)}

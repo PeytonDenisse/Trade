@@ -12,7 +12,9 @@ import {validateIneIdentity} from './ine-identity';
 import {expireRequests,lifecyclePost} from './api-lifecycle';
 import type {Ctx} from './api-context';
 import {enqueueProviderReview,ownReviewState,type ReviewQueue} from './provider-review-jobs';
-type Env=DbEnv&{BUCKET?:any,DEMO_ENABLED?:string,MONGODB_FILES?:string,PROVIDER_REVIEW_QUEUE?:ReviewQueue};
+import {createLogger,log,logContext,logPath,requestId,runWithLogContext} from './logger';
+import {clientLogReport} from './client-log-api';
+type Env=DbEnv&{BUCKET?:any,DEMO_ENABLED?:string,MONGODB_FILES?:string,PROVIDER_REVIEW_QUEUE?:ReviewQueue,LOG_LEVEL?:string,SLOW_MS?:string};
 const json=(data:any,status=200,headers:Record<string,string>={})=>Response.json(data,{status,headers:{'Cache-Control':'no-store',...headers}});
 const id=()=>crypto.randomUUID();
 // Replaces the SQL JOIN on users: copies the user's name from `field` into `as`.
@@ -36,27 +38,56 @@ function mongoStorage(db:Db){
  };
 }
 export function handle(req:Request,env:Env){
- return withDb(env,db=>{
-  const BUCKET=env.MONGODB_FILES==='true'?mongoStorage(db):env.BUCKET;
-  return route(req,{...env,BUCKET},db);
- }).catch((e:any)=>json({error:e.message||'No pudimos completar la operación.'},500));
+ const rid=requestId(req.headers.get('x-request-id'));
+ return runWithLogContext({requestId:rid,method:req.method,path:logPath(new URL(req.url).pathname),logger:createLogger({level:env.LOG_LEVEL})},async()=>{
+  const start=performance.now(),path=logPath(new URL(req.url).pathname);
+  log.debug('request iniciado');
+  let response:Response;
+  try{
+   response=new URL(req.url).pathname==='/api/log-cliente'?await clientLogReport(req):await withDb(env,db=>{
+    const BUCKET=env.MONGODB_FILES==='true'?mongoStorage(db):env.BUCKET;
+    return route(req,{...env,BUCKET},db);
+   });
+  }catch(e:any){
+   log.error('operación fallida',{method:req.method,path,code:'INTERNAL_ERROR',error:e});
+   const status=Number.isInteger(e.status)&&e.status>=500&&e.status<=599?e.status:500;
+   response=json({error:'No pudimos completar la operación.',codigoDeSoporte:rid},status);
+  }
+  const elapsed=performance.now()-start,duracion_ms=Math.round(elapsed*100)/100,fields={method:req.method,path,status:response.status,duracion_ms};
+  // A failed operation is logged once above; its HTTP summary has no duplicate stack.
+  const level=response.status>=500?'error':response.status>=400?'warn':path==='/api/me'?'debug':'info';
+  log[level]('request completado',fields);
+  const threshold=Number(env.SLOW_MS??1000),slow=Number.isFinite(threshold)&&threshold>=0?threshold:1000;
+  if(elapsed>slow)log.warn('request lento',{...fields,umbral_ms:slow});
+  const headers=new Headers(response.headers);headers.set('x-request-id',rid);
+  headers.set('Cache-Control',response.headers.get('Cache-Control')??'no-store');
+  return new Response(response.body,{status:response.status,headers});
+ });
 }
 async function route(req:Request,env:Env,db:Db){
  const url=new URL(req.url),path=url.pathname.replace(/^\/api\//,''),c=(name:string)=>db.collection<any>(name);
- const one=(name:string,filter:any,projection:any={})=>c(name).findOne(filter,{projection:{_id:0,...projection}});
- const all=(name:string,filter:any,sort:any={},projection:any={})=>c(name).find(filter,{projection:{_id:0,...projection},sort}).toArray();
- const agg=(name:string,pipeline:any[])=>c(name).aggregate(pipeline).toArray();
- const fail=(message:string,status=400)=>{throw Object.assign(new Error(message),{status})};
+ const query=async<T>(collection:string,operation:string,run:()=>Promise<T>)=>{
+  const start=performance.now();
+  const result=await run();
+  log.debug('consulta de base de datos completada',{collection,operation,duracion_ms:Math.round((performance.now()-start)*100)/100,count:Array.isArray(result)?result.length:result?1:0});
+  return result;
+ };
+ const one=(name:string,filter:any,projection:any={})=>query(name,'findOne',()=>c(name).findOne(filter,{projection:{_id:0,...projection}}));
+ const all=(name:string,filter:any,sort:any={},projection:any={})=>query(name,'find',()=>c(name).find(filter,{projection:{_id:0,...projection},sort}).toArray());
+ const agg=(name:string,pipeline:any[])=>query(name,'aggregate',()=>c(name).aggregate(pipeline).toArray());
+ const fail=(message:string,status=400,code=status===401?'AUTH_REQUIRED':status===403?'ACCESS_DENIED':status===404?'NOT_FOUND':status===409?'CONFLICT':'VALIDATION_FAILED')=>{throw Object.assign(new Error(message),{status,code})};
  // Body ids go straight into filters, so reject objects like {"$ne":null}.
  const sid=(v:unknown)=>typeof v==='string'?v:fail('Datos inválidos.');
  const token=req.headers.get('cookie')?.match(/(?:^|;\s*)trade_session=([^;]+)/)?.[1];
  const session=token?await one('sessions',{token,expires:{$gt:Date.now()}}):null;
  const user:any=session?await one('users',{id:session.user_id,...ACTIVE},{id:1,name:1,email:1,role:1,photo:1}):null;
+ const logging=logContext();if(logging&&user){logging.userId=user.id;logging.role=user.role}
+ log.debug('sesión comprobada',{authenticated:Boolean(user),sessionPresent:Boolean(token)});
  if(user?.photo)user.photo_url='/api/files/'+user.photo;
  const auth=()=>{if(!user)fail('Inicia sesión para continuar.',401);return user};
  const automaticReviewAvailable=Boolean(env.PROVIDER_REVIEW_QUEUE&&env.MONGODB_FILES==='true');
  const ctx:Ctx={db,c,one,all,agg,fail:fail as Ctx['fail'],sid,id,json,user,auth,token,url,automaticReviewAvailable};
- const scheduleReview=(providerId:string,documentId:string)=>enqueueProviderReview(db,automaticReviewAvailable?env.PROVIDER_REVIEW_QUEUE:undefined,providerId,documentId).catch(()=>false);
+ const scheduleReview=(providerId:string,documentId:string)=>enqueueProviderReview(db,automaticReviewAvailable?env.PROVIDER_REVIEW_QUEUE:undefined,providerId,documentId).catch((error)=>{log.error('revisión automática no programada',{providerId,error});return false});
  const own=async(rid:string)=>{const r=await one('requests',{id:rid});if(!r)fail('Solicitud no encontrada.',404);return r as any};
  // A request asked to one provider (target) is only open to that provider.
  const openTo=(r:any,uid:string)=>!r.target||r.target===uid;
@@ -95,7 +126,7 @@ async function route(req:Request,env:Env,db:Db){
  if(path==='upload'){
  if(!env.BUCKET)fail('La carga de imágenes está deshabilitada temporalmente.',503);
  auth();const form=await req.formData(),file=form.get('file') as File,kind=String(form.get('kind')),rid=String(form.get('request')||'');if(!file||typeof file.arrayBuffer!=='function'||file.size>5*1024*1024||file.size===0)fail('Adjunta una imagen de hasta 5 MB.');if(!['photo','document','avatar','problem','before','after'].includes(kind))fail('Tipo de imagen inválido.');if(rid){const r=await own(rid);if(kind==='problem'){if(r.owner!==user.id||r.status!=='Activa')fail('Solo puedes añadir fotografías a tus solicitudes activas.',403)}else if(['before','after'].includes(kind)){if(r.provider!==user.id||r.status!=='Asignada')fail('Solo el proveedor asignado puede registrar evidencia durante el trabajo.',403)}else fail('Tipo de archivo no permitido.')}else if(!['photo','document','avatar'].includes(kind))fail('Selecciona un servicio.');
- const bytes=new Uint8Array(await file.arrayBuffer());const png=bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71&&bytes[4]===13&&bytes[5]===10&&bytes[6]===26&&bytes[7]===10;const jpg=bytes[0]===255&&bytes[1]===216&&bytes[2]===255;const webp=String.fromCharCode(...bytes.slice(0,4))==='RIFF'&&String.fromCharCode(...bytes.slice(8,12))==='WEBP';const mime=png?'image/png':jpg?'image/jpeg':webp?'image/webp':'';if(!mime||mime!==file.type)fail('Usa una imagen PNG, JPG o WebP válida.');const fid=id();await env.BUCKET.put(fid,bytes,{httpMetadata:{contentType:mime}});await c('files').insertOne({id:fid,owner:user.id,request:rid||null,kind,mime});return json({id:fid},201);
+ const bytes=new Uint8Array(await file.arrayBuffer());const png=bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71&&bytes[4]===13&&bytes[5]===10&&bytes[6]===26&&bytes[7]===10;const jpg=bytes[0]===255&&bytes[1]===216&&bytes[2]===255;const webp=String.fromCharCode(...bytes.slice(0,4))==='RIFF'&&String.fromCharCode(...bytes.slice(8,12))==='WEBP';const mime=png?'image/png':jpg?'image/jpeg':webp?'image/webp':'';if(!mime||mime!==file.type)fail('Usa una imagen PNG, JPG o WebP válida.');const fid=id();await env.BUCKET.put(fid,bytes,{httpMetadata:{contentType:mime}});await c('files').insertOne({id:fid,owner:user.id,request:rid||null,kind,mime});log.info('archivo almacenado',{fileId:fid,fileKind:kind,mime,size_bytes:bytes.byteLength,serviceRequestId:rid||undefined});return json({id:fid},201);
  }
  const b:any=await req.json().catch(()=>fail('Datos inválidos.'));
  // This shared seed endpoint relies on the verified owner-private Sites boundary.
@@ -104,9 +135,9 @@ async function route(req:Request,env:Env,db:Db){
  const accountReply=await accountPost(ctx,path,b);if(accountReply)return accountReply;
  if(path==='register'||path==='login'){
  const email=required(b.email,'Correo',254).toLowerCase(),pw=required(b.password,'Contraseña',128);if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))fail('Escribe un correo válido.');let u:any;
- if(path==='register'){if(!(await getSettings(db)).registrationOpen)fail('El registro de cuentas nuevas está cerrado por ahora.',403);if(pw.length<10)fail('La contraseña debe tener al menos 10 caracteres.');if(await one('users',{email}))fail('Este correo ya tiene una cuenta.',409);const uid=id(),salt=id();await c('users').insertOne({id:uid,name:required(b.name,'Nombre',100),email,hash:await passwordHash(pw,salt),salt,role:'cliente',active:true,created_at:new Date().toISOString()});u={id:uid}}else{u=await one('users',{email});if(!u||await passwordHash(pw,u.salt)!==u.hash)fail('Correo o contraseña incorrectos.',401);if(u.active===false)fail('Esta cuenta está desactivada'+(u.deactivated_reason?': '+u.deactivated_reason:'')+'. Contacta a administración.',403)}const session=id()+id();await c('sessions').insertOne({token:session,user_id:u.id,expires:Date.now()+86400000});return json({ok:true},200,{'Set-Cookie':`trade_session=${session}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${url.protocol==='https:'?'; Secure':''}`})
+ if(path==='register'){if(!(await getSettings(db)).registrationOpen)fail('El registro de cuentas nuevas está cerrado por ahora.',403);if(pw.length<10)fail('La contraseña debe tener al menos 10 caracteres.');if(await one('users',{email}))fail('Este correo ya tiene una cuenta.',409);const uid=id(),salt=id();await c('users').insertOne({id:uid,name:required(b.name,'Nombre',100),email,hash:await passwordHash(pw,salt),salt,role:'cliente',active:true,created_at:new Date().toISOString()});u={id:uid,role:'cliente'}}else{u=await one('users',{email});const logging=logContext();if(logging&&u){logging.userId=u.id;logging.role=u.role}if(!u)fail('Correo o contraseña incorrectos.',401,'ACCOUNT_NOT_FOUND');if(await passwordHash(pw,u.salt)!==u.hash)fail('Correo o contraseña incorrectos.',401,'INVALID_CREDENTIALS');if(u.active===false)fail('Esta cuenta está desactivada'+(u.deactivated_reason?': '+u.deactivated_reason:'')+'. Contacta a administración.',403,'ACCOUNT_DISABLED')}const session=id()+id();await c('sessions').insertOne({token:session,user_id:u.id,expires:Date.now()+86400000});const logging=logContext();if(logging){logging.userId=u.id;logging.role=u.role}log.info(path==='login'?'login exitoso':'cuenta registrada');return json({ok:true},200,{'Set-Cookie':`trade_session=${session}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${url.protocol==='https:'?'; Secure':''}`})
  }
- if(path==='logout'){if(token)await c('sessions').deleteOne({token});return json({ok:true},200,{'Set-Cookie':'trade_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'})}
+ if(path==='logout'){if(token)await c('sessions').deleteOne({token});log.info('sesión cerrada');return json({ok:true},200,{'Set-Cookie':'trade_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'})}
  auth();
  const adminReply=await adminPost(ctx,path,b)??await lifecyclePost(ctx,path,b);if(adminReply)return adminReply;
  // Trades offered right now; new registrations and requests must use one of them.
@@ -117,17 +148,22 @@ async function route(req:Request,env:Env,db:Db){
   if(document===previousDocument)fail('Adjunta una nueva captura para volver a revisión.');
   const result=await c('providers').updateOne({id:user.id,status:'Pendiente',document:previousDocument,'analysis.outcome':'review'},{$set:{document,identity,analysis_eligible:true},$unset:{analysis:''}});
   if(!result.modifiedCount)fail('El registro cambió o ya fue resuelto. Actualiza tu perfil.',409);
-  await scheduleReview(user.id,document);
+  await scheduleReview(user.id,document);log.info('identificación reenviada a revisión',{providerId:user.id});
   return json({ok:true});
  }
- if(path==='apply'){if(user.role==='admin')fail('Las cuentas de administración no pueden registrarse como proveedores.',403);const previous:any=await one('providers',{id:user.id});if(previous&&previous.status!=='Rechazada')fail('Ya enviaste tu registro como proveedor.',409);if(!(await getSettings(db)).providerApplicationsOpen)fail('Los registros de proveedores están cerrados por ahora.',403);const identity=validateIneIdentity(b.identity);const record={id:user.id,...(list=>({trade:list[0],trades:list}))(tradeList(b.trades??b.trade,offered)),experience:required(b.experience,'Experiencia',500),zone:required(b.zone,'Zona',200),description:required(b.description,'Descripción',2000),photo:await fileOwned(b.photo,'photo'),document:await fileOwned(b.document,'document'),identity,analysis_eligible:true,status:'Pendiente',active:true};if(previous)await c('providers').deleteOne({id:user.id,status:'Rechazada'});await c('providers').insertOne(record);await scheduleReview(user.id,record.document);return json({ok:true},201)}
+ if(path==='apply'){if(user.role==='admin')fail('Las cuentas de administración no pueden registrarse como proveedores.',403);const previous:any=await one('providers',{id:user.id});if(previous&&previous.status!=='Rechazada')fail('Ya enviaste tu registro como proveedor.',409);if(!(await getSettings(db)).providerApplicationsOpen)fail('Los registros de proveedores están cerrados por ahora.',403);const identity=validateIneIdentity(b.identity);const record={id:user.id,...(list=>({trade:list[0],trades:list}))(tradeList(b.trades??b.trade,offered)),experience:required(b.experience,'Experiencia',500),zone:required(b.zone,'Zona',200),description:required(b.description,'Descripción',2000),photo:await fileOwned(b.photo,'photo'),document:await fileOwned(b.document,'document'),identity,analysis_eligible:true,status:'Pendiente',active:true};if(previous)await c('providers').deleteOne({id:user.id,status:'Rechazada'});await c('providers').insertOne(record);await scheduleReview(user.id,record.document);log.info('registro de proveedor enviado',{providerId:user.id});return json({ok:true},201)}
  // Providers hire other trades; a plumber posting a plumbing request makes no sense.
  if(path==='requests'){if(user.role==='admin')fail('Las cuentas de administración no publican solicitudes de servicio.',403);const registration:any=await one('providers',{id:user.id,status:{$ne:'Rechazada'}});const {maxOpenRequests}=await getSettings(db);if(await c('requests').countDocuments({owner:user.id,status:'Activa'})>=maxOpenRequests)fail(`Ya tienes ${maxOpenRequests} solicitudes activas; espera a que avancen o cancela alguna.`,409);if(registration&&tradesOf(registration).includes(trade(b.trade,offered)))fail(`No puedes publicar solicitudes de ${trade(b.trade,offered)}: es uno de tus oficios.`,403);let target:string|null=null;if(b.provider!==undefined&&b.provider!==null&&b.provider!==''){target=sid(b.provider);if(target===user.id)fail('No puedes pedirte una cotización a ti mismo.',403);const chosen:any=await approved(target);if(!chosen)fail('Ese profesional no está disponible.',404);if(!tradesOf(chosen).includes(trade(b.trade,offered)))fail(`Ese profesional no ofrece ${trade(b.trade,offered)}.`,400)}
-  const location=serviceLocation(b.location);const rid=id();await c('requests').insertOne({id:rid,owner:user.id,trade:trade(b.trade,offered),description:required(b.description,'Descripción'),date:date(b.date),status:'Activa',provider:null,quote:null,created:new Date().toISOString(),...(target?{target}:{}),...(location?{location}:{})});return json({id:rid},201)}
- if(path==='quote'){const p=await provider(),r=await own(sid(b.request));if(r.status!=='Activa'||!tradesOf(p).includes(r.trade)||r.owner===user.id||!openTo(r,user.id))fail('No puedes cotizar esta solicitud.',403);if(await one('quotes',{request:r.id,provider:user.id}))fail('Ya enviaste una cotización.',409);const qid=id();await c('quotes').insertOne({id:qid,request:r.id,provider:user.id,price:price(b.price),description:required(b.description,'Incluye'),status:'Pendiente'});if(!await one('requests',{id:r.id,status:'Activa'})){await c('quotes').deleteOne({id:qid});fail('La solicitud ya no está activa.',409)}return json({ok:true},201)}
- if(path==='accept'){const q:any=await one('quotes',{id:sid(b.id)});if(!q)fail('Cotización no encontrada.',404);const r=await own(q.request);if(r.owner!==user.id)fail('Solo el cliente puede elegir la cotización.',403);if(r.status!=='Activa'||q.status!=='Pendiente')fail('Ya se seleccionó una propuesta.',409);if(!(await c('requests').updateOne({id:r.id,status:'Activa',owner:user.id},{$set:{status:'Asignada',provider:q.provider,quote:q.id}})).modifiedCount)fail('Otra cotización fue aceptada primero.',409);await c('quotes').updateMany({request:r.id},[{$set:{status:{$cond:[{$eq:['$id',q.id]},'Aceptada','No seleccionada']}}}]);return json({ok:true})}
- if(path==='finish'||path==='confirm'){const r=await own(sid(b.request)),finish=path==='finish';if((finish?r.provider:r.owner)!==user.id)fail('No tienes permiso para cambiar este servicio.',403);const previous=finish?'Asignada':'Terminado',next=finish?'Terminado':'Completado';if(r.status!==previous)fail('El servicio no está en el estado requerido.',409);if(!(await c('requests').updateOne({id:r.id,status:previous},{$set:{status:next}})).modifiedCount)fail('El servicio ya cambió de estado.',409);return json({ok:true})}
- if(path==='review'){const r=await own(sid(b.request));if(r.owner!==user.id||r.status!=='Completado')fail('Solo puedes evaluar tus servicios completados.',403);if(b.stars===undefined&&b.comment===undefined)fail('Añade una calificación o comentario.');const rating=b.stars===undefined?null:stars(b.stars),comment=b.comment===undefined?null:required(b.comment,'Comentario',1000);await c('reviews').updateOne({request:r.id},{$set:{...(rating===null?{}:{stars:rating}),...(comment===null?{}:{comment})},$setOnInsert:{provider:r.provider,owner:user.id}},{upsert:true});return json({ok:true})}
+  const location=serviceLocation(b.location);const rid=id();await c('requests').insertOne({id:rid,owner:user.id,trade:trade(b.trade,offered),description:required(b.description,'Descripción'),date:date(b.date),status:'Activa',provider:null,quote:null,created:new Date().toISOString(),...(target?{target}:{}),...(location?{location}:{})});log.info('solicitud creada',{serviceRequestId:rid,trade:trade(b.trade,offered),status:'Activa',providerId:target||undefined});return json({id:rid},201)}
+ if(path==='quote'){const p=await provider(),r=await own(sid(b.request));if(r.status!=='Activa'||!tradesOf(p).includes(r.trade)||r.owner===user.id||!openTo(r,user.id))fail('No puedes cotizar esta solicitud.',403);if(await one('quotes',{request:r.id,provider:user.id}))fail('Ya enviaste una cotización.',409);const qid=id();await c('quotes').insertOne({id:qid,request:r.id,provider:user.id,price:price(b.price),description:required(b.description,'Incluye'),status:'Pendiente'});if(!await one('requests',{id:r.id,status:'Activa'})){await c('quotes').deleteOne({id:qid});fail('La solicitud ya no está activa.',409)}log.info('cotización enviada',{serviceRequestId:r.id,quoteId:qid,amount:price(b.price),currency:'MXN',status:'Pendiente'});return json({ok:true},201)}
+ if(path==='accept'){const q:any=await one('quotes',{id:sid(b.id)});if(!q)fail('Cotización no encontrada.',404);const r=await own(q.request);if(r.owner!==user.id)fail('Solo el cliente puede elegir la cotización.',403);if(r.status!=='Activa'||q.status!=='Pendiente')fail('Ya se seleccionó una propuesta.',409);if(!(await c('requests').updateOne({id:r.id,status:'Activa',owner:user.id},{$set:{status:'Asignada',provider:q.provider,quote:q.id}})).modifiedCount)fail('Otra cotización fue aceptada primero.',409);await c('quotes').updateMany({request:r.id},[{$set:{status:{$cond:[{$eq:['$id',q.id]},'Aceptada','No seleccionada']}}}]);log.info('cotización aceptada',{serviceRequestId:r.id,quoteId:q.id,providerId:q.provider,amount:q.price,currency:'MXN',previousStatus:'Activa',status:'Asignada'});return json({ok:true})}
+ if(path==='finish'||path==='confirm'){const r=await own(sid(b.request)),finish=path==='finish';if((finish?r.provider:r.owner)!==user.id)fail('No tienes permiso para cambiar este servicio.',403);const previous=finish?'Asignada':'Terminado',next=finish?'Terminado':'Completado';if(r.status!==previous)fail('El servicio no está en el estado requerido.',409);if(!(await c('requests').updateOne({id:r.id,status:previous},{$set:{status:next}})).modifiedCount)fail('El servicio ya cambió de estado.',409);log.info(finish?'servicio terminado':'servicio completado',{serviceRequestId:r.id,previousStatus:previous,status:next});return json({ok:true})}
+ if(path==='review'){const r=await own(sid(b.request));if(r.owner!==user.id||r.status!=='Completado')fail('Solo puedes evaluar tus servicios completados.',403);if(b.stars===undefined&&b.comment===undefined)fail('Añade una calificación o comentario.');const rating=b.stars===undefined?null:stars(b.stars),comment=b.comment===undefined?null:required(b.comment,'Comentario',1000);await c('reviews').updateOne({request:r.id},{$set:{...(rating===null?{}:{stars:rating}),...(comment===null?{}:{comment})},$setOnInsert:{provider:r.provider,owner:user.id}},{upsert:true});log.info('reseña guardada',{serviceRequestId:r.id,providerId:r.provider,rating,commentProvided:comment!==null});return json({ok:true})}
  return json({error:'Ruta no encontrada.'},404);
- }catch(e:any){return json({error:e.code===11000?'El registro ya existe.':e.message||'No pudimos completar la operación.'},e.status||400)}
+ }catch(e:any){
+  const status=e.code===11000?409:e.status;
+  if(!Number.isInteger(status)||status<400||status>=500)throw e;
+  log.warn(path==='login'?'login fallido':'operación rechazada',{path:logPath(url.pathname),status,code:e.code===11000?'DUPLICATE_RECORD':e.code??'REQUEST_REJECTED',motivo:e.code===11000?'registro_duplicado':status===401?'autenticacion_requerida_o_invalida':status===403?'acceso_denegado':'validacion_o_conflicto'});
+  return json({error:e.code===11000?'El registro ya existe.':e.message||'No pudimos completar la operación.'},status);
+ }
 }

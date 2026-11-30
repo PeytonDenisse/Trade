@@ -1,6 +1,7 @@
 import {required,passwordHash} from './rules';
 import {sha256,type Ctx} from './api-context';
 import {audit} from './api-admin';
+import {log} from './logger';
 
 const DAY=86400000;
 const clearCookie={'Set-Cookie':'trade_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'};
@@ -22,6 +23,7 @@ export async function accountPost(x:Ctx,path:string,b:any){
   const email=required(b.email,'Correo',254).toLowerCase();
   const u=await x.one('users',{email,active:{$ne:false}},{id:1});
   if(u){const open=await x.one('password_resets',{user_id:u.id,status:{$in:['Solicitada','Enviada']}});const requested=new Date().toISOString();if(open)await x.c('password_resets').updateOne({id:open.id},{$set:{requested}});else await x.c('password_resets').insertOne({id:x.id(),user_id:u.id,status:'Solicitada',requested,token_hash:null,expires:null,issued_by:null})}
+  log.info('recuperación de cuenta solicitada',{targetId:u?.id,accountFound:Boolean(u)});
   return x.json({ok:true,message:'Si el correo tiene una cuenta, administración te enviará un enlace para crear una contraseña nueva.'});
  }
  if(path==='reset'){
@@ -32,7 +34,8 @@ export async function accountPost(x:Ctx,path:string,b:any){
   await x.c('users').updateOne({id:r.user_id},{$set:{hash:await passwordHash(pw,salt),salt}});
   await x.c('password_resets').updateOne({id:r.id},{$set:{status:'Usada',token_hash:null}});
   // A new password signs out every device that knew the old one.
-  await x.c('sessions').deleteMany({user_id:r.user_id});
+  const revoked=await x.c('sessions').deleteMany({user_id:r.user_id});
+  log.info('credenciales restablecidas',{targetId:r.user_id,sessionsRevoked:revoked.deletedCount});
   return x.json({ok:true});
  }
  if(path==='reset-link'){
@@ -52,6 +55,7 @@ export async function accountPost(x:Ctx,path:string,b:any){
   if(b.photo!==undefined){if(b.photo===null)set.photo=null;else{const fid=x.sid(b.photo);if(!await x.one('files',{id:fid,owner:x.user.id,kind:'avatar'}))x.fail('Sube la foto de nuevo.');set.photo=fid}}
   if(!Object.keys(set).length)x.fail('No hay cambios que guardar.');
   await x.c('users').updateOne({id:x.user.id},{$set:set});
+  log.info('cuenta actualizada',{changedFields:Object.keys(set)});
   return x.json({ok:true});
  }
  if(path==='account-password'){
@@ -61,7 +65,8 @@ export async function accountPost(x:Ctx,path:string,b:any){
   const salt=x.id();
   await x.c('users').updateOne({id:u.id},{$set:{hash:await passwordHash(pw,salt),salt}});
   // Other devices sign out; this one stays signed in.
-  await x.c('sessions').deleteMany({user_id:u.id,token:{$ne:x.token}});
+  const revoked=await x.c('sessions').deleteMany({user_id:u.id,token:{$ne:x.token}});
+  log.info('credenciales actualizadas',{sessionsRevoked:revoked.deletedCount});
   return x.json({ok:true});
  }
  if(path==='account-deactivate'){
@@ -70,6 +75,7 @@ export async function accountPost(x:Ctx,path:string,b:any){
   if(await passwordHash(required(b.password,'Contraseña',128),u.salt)!==u.hash)x.fail('La contraseña no es correcta.',403);
   await x.c('users').updateOne({id:u.id},{$set:{active:false}});
   await x.c('sessions').deleteMany({user_id:u.id});
+  log.info('cuenta desactivada',{targetId:u.id});
   return x.json({ok:true},200,clearCookie);
  }
  return null;

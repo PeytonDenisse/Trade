@@ -1,6 +1,7 @@
 import {required} from './rules';
 import {getSettings} from './settings-db';
 import type {Ctx} from './api-context';
+import {log} from './logger';
 
 // Request states beyond the happy path (design PDF, section 6):
 // Cancelada (the client or an admin closed it), Vencida (no quote accepted in time),
@@ -13,8 +14,9 @@ export async function expireRequests(x:Ctx){
  const old=await x.all('requests',{status:'Activa',created:{$lt:limit}},{},{id:1});
  if(!old.length)return;
  const ids=old.map(r=>r.id);
- await x.c('requests').updateMany({id:{$in:ids},status:'Activa'},{$set:{status:'Vencida'}});
+ const expired=await x.c('requests').updateMany({id:{$in:ids},status:'Activa'},{$set:{status:'Vencida'}});
  await x.c('quotes').updateMany({request:{$in:ids},status:'Pendiente'},{$set:{status:'No seleccionada'}});
+ log.info('solicitudes vencidas',{count:expired.modifiedCount,expiryDays:requestExpiryDays});
 }
 
 export async function lifecyclePost(x:Ctx,path:string,b:any){
@@ -26,6 +28,7 @@ export async function lifecyclePost(x:Ctx,path:string,b:any){
   const why=b.reason?required(b.reason,'Motivo',300):null;
   if(!(await x.c('requests').updateOne({id:r.id,status:'Activa'},{$set:{status:'Cancelada',closed_reason:why}})).modifiedCount)x.fail('La solicitud ya cambió de estado.',409);
   await x.c('quotes').updateMany({request:r.id,status:'Pendiente'},{$set:{status:'No seleccionada'}});
+  log.info('solicitud cancelada',{serviceRequestId:r.id,previousStatus:r.status,status:'Cancelada',reasonProvided:Boolean(why)});
   return x.json({ok:true});
  }
  // Reporting a problem works like a return: the job stops until administration decides.
@@ -40,6 +43,7 @@ export async function lifecyclePost(x:Ctx,path:string,b:any){
   await x.c('reports').insertOne(report);
   // A finished job cannot be confirmed while the report is open; a completed one keeps its state.
   if(r.status!=='Completado')await x.c('requests').updateOne({id:r.id},{$set:{status:'En disputa'}});
+  log.info('problema de servicio reportado',{serviceRequestId:r.id,reportId:report.id,previousStatus:r.status,status:r.status==='Completado'?'Completado':'En disputa'});
   return x.json({id:report.id},201);
  }
  return null;

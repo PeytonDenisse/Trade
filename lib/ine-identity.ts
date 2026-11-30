@@ -1,3 +1,4 @@
+import {ValidationError} from './validation-error';
 // Private data declared by an applicant. A structurally valid CURP does not
 // prove that the identifier belongs to the person or that the INE is genuine.
 export type IneIdentity = {
@@ -31,36 +32,36 @@ const states = new Set('AS BC BS CC CL CM CS CH DF DG GT GR HG JC MC MN MS NT NL
 const curpShape = /^[A-ZÑ&][AEIOUX][A-ZÑ&]{2}\d{6}[HMX][A-Z]{2}[B-DF-HJ-NP-TV-Z]{3}[A-Z0-9]\d$/;
 
 function text(value: unknown, label: string, max: number, optional = false): string {
-  if (typeof value !== 'string') throw new Error(`${label}: escribe un texto válido.`);
+  if (typeof value !== 'string') throw new ValidationError(`${label}: escribe un texto válido.`);
   const clean = value.replace(/\s+/gu, ' ').trim();
   if ((!optional && !clean) || clean.length > max || /[\u0000-\u001f\u007f]/u.test(clean))
-    throw new Error(`${label}: completa el campo (máximo ${max} caracteres).`);
+    throw new ValidationError(`${label}: completa el campo (máximo ${max} caracteres).`);
   return clean;
 }
 
 function birthDate(value: unknown): string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value))
-    throw new Error('Fecha de nacimiento: usa el formato AAAA-MM-DD.');
+    throw new ValidationError('Fecha de nacimiento: usa el formato AAAA-MM-DD.');
   const parsed = new Date(`${value}T00:00:00.000Z`);
   if (value.startsWith('0000') || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value || value > new Date().toISOString().slice(0, 10))
-    throw new Error('Fecha de nacimiento: selecciona una fecha real que no sea futura.');
+    throw new ValidationError('Fecha de nacimiento: selecciona una fecha real que no sea futura.');
   return value;
 }
 
 function validity(value: unknown): string {
   const clean = text(value, 'Vigencia del INE', 16).replace(/\s*[-–]\s*/gu, '-');
   if (!/^(?:19|20|21)\d{2}(?:-(?:19|20|21)\d{2})?$/.test(clean))
-    throw new Error('Vigencia del INE: indica el año o periodo impreso, por ejemplo 2030 o 2020-2030.');
+    throw new ValidationError('Vigencia del INE: indica el año o periodo impreso, por ejemplo 2030 o 2020-2030.');
   const [start, end] = clean.split('-').map(Number);
   if (end !== undefined && end < start)
-    throw new Error('Vigencia del INE: el año final debe ser igual o posterior al inicial.');
+    throw new ValidationError('Vigencia del INE: el año final debe ser igual o posterior al inicial.');
   return clean;
 }
 
 function curpValue(value: unknown): string {
   const curp = typeof value === 'string' ? value.replace(/\s+/gu, '').toUpperCase() : '';
   if (curp.length !== 18 || !curpShape.test(curp) || !states.has(curp.slice(11, 13)))
-    throw new Error('CURP: verifica sus 18 caracteres y su estructura.');
+    throw new ValidationError('CURP: verifica sus 18 caracteres y su estructura.');
   const year = Number(curp.slice(4, 6));
   const month = Number(curp.slice(6, 8));
   const day = Number(curp.slice(8, 10));
@@ -71,18 +72,18 @@ function curpValue(value: unknown): string {
     const parsed = new Date(Date.UTC(fullYear, month - 1, day));
     return parsed.getUTCFullYear() === fullYear && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
   });
-  if (!realDay) throw new Error('CURP: la fecha contenida en la clave no es válida.');
+  if (!realDay) throw new ValidationError('CURP: la fecha contenida en la clave no es válida.');
   return curp;
 }
 
 function postalCode(value: unknown): string {
   const clean = text(value, 'Código postal', 5);
-  if (!/^\d{5}$/.test(clean)) throw new Error('Código postal: escribe cinco dígitos.');
+  if (!/^\d{5}$/.test(clean)) throw new ValidationError('Código postal: escribe cinco dígitos.');
   return clean;
 }
 
 function sexValue(value: unknown): 'H' | 'M' | 'NB' {
-  if (value !== 'H' && value !== 'M' && value !== 'NB') throw new Error('Sexo o género: selecciona una opción válida.');
+  if (value !== 'H' && value !== 'M' && value !== 'NB') throw new ValidationError('Sexo o género: selecciona una opción válida.');
   return value;
 }
 
@@ -123,13 +124,13 @@ export function ineIdentityErrors(input: unknown): Partial<Record<keyof IneIdent
 
 export function validateIneIdentity(input: unknown): IneIdentity {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.getPrototypeOf(input) !== Object.prototype)
-    throw new Error('Completa los datos de identificación.');
+    throw new ValidationError('Completa los datos de identificación.');
   const source = input as Record<string, unknown>;
   if (Object.keys(source).some(key => !fields.includes(key as typeof fields[number])))
-    throw new Error('Los datos de identificación contienen campos no permitidos.');
+    throw new ValidationError('Los datos de identificación contienen campos no permitidos.');
   const errors = ineIdentityErrors(source);
   const first = fields.find(field => errors[field]);
-  if (first) throw new Error(errors[first]);
+  if (first) throw new ValidationError(errors[first]);
   return {
     nombres: checks.nombres(source.nombres),
     apellidoPaterno: checks.apellidoPaterno(source.apellidoPaterno),

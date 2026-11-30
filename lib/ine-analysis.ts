@@ -1,3 +1,4 @@
+import {ValidationError} from './validation-error';
 import {validateIneIdentity,type IneIdentity} from './ine-identity';
 import {evaluateInePreliminary} from './ine-preliminary';
 
@@ -19,19 +20,19 @@ export function normalizeIneValue(value:string){return value.normalize('NFD').re
 
 // This endpoint accepts only bounded, structured evidence, never full OCR text.
 export function cleanIneEvidence(input:unknown):IneEvidence{
- if(!input||typeof input!=='object'||Array.isArray(input))throw Error('Falta la evidencia de las dos lecturas.');
+ if(!input||typeof input!=='object'||Array.isArray(input))throw new ValidationError('Falta la evidencia de las dos lecturas.');
  const source=input as any;
  function reading(raw:any):IneReading{
-  if(!raw||typeof raw!=='object'||!raw.values||!raw.confidence||Array.isArray(raw.values)||Array.isArray(raw.confidence))throw Error('Lectura OCR inválida.');
+  if(!raw||typeof raw!=='object'||!raw.values||!raw.confidence||Array.isArray(raw.values)||Array.isArray(raw.confidence))throw new ValidationError('Lectura OCR inválida.');
   const out:IneReading={values:{},confidence:{}};
   for(const field of identityKeys){
-   if(raw.values[field]!==undefined){if(typeof raw.values[field]!=='string'||raw.values[field].length>300)throw Error('Campo OCR inválido.');Object.assign(out.values,{[field]:raw.values[field]})}
-   if(raw.confidence[field]!==undefined){const n=raw.confidence[field];if(typeof n!=='number'||!Number.isFinite(n)||n<0||n>100)throw Error('Confianza OCR inválida.');out.confidence[field]=n}
+   if(raw.values[field]!==undefined){if(typeof raw.values[field]!=='string'||raw.values[field].length>300)throw new ValidationError('Campo OCR inválido.');Object.assign(out.values,{[field]:raw.values[field]})}
+   if(raw.confidence[field]!==undefined){const n=raw.confidence[field];if(typeof n!=='number'||!Number.isFinite(n)||n<0||n>100)throw new ValidationError('Confianza OCR inválida.');out.confidence[field]=n}
   }
   return out;
  }
- if(!Array.isArray(source.warnings)||source.warnings.length>5||source.warnings.some((w:unknown)=>typeof w!=='string'||!allowedWarnings.has(w)))throw Error('Indicadores de calidad inválidos.');
- if(source.failure!==undefined&&!['processing-error','image-unreadable'].includes(source.failure))throw Error('Fallo de análisis inválido.');
+ if(!Array.isArray(source.warnings)||source.warnings.length>5||source.warnings.some((w:unknown)=>typeof w!=='string'||!allowedWarnings.has(w)))throw new ValidationError('Indicadores de calidad inválidos.');
+ if(source.failure!==undefined&&!['processing-error','image-unreadable'].includes(source.failure))throw new ValidationError('Fallo de análisis inválido.');
  return {original:reading(source.original),processed:reading(source.processed),warnings:[...new Set<string>(source.warnings)],...(source.failure?{failure:source.failure}:{})};
 }
 

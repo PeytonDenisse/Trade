@@ -51,6 +51,7 @@ const [refreshing,setRefreshing]=useState(false),[refreshVersion,setRefreshVersi
 // Where to go after login/registration; empty means the role start page (Mi inicio).
 const [authDestination,setAuthDestination]=useState('');
 const loadSequence=useRef(0);
+const initialSessionStarted=useRef(false);
 const menuToggle=useRef<HTMLButtonElement>(null);
 const navigation=useRef<HTMLElement>(null);
 useEffect(()=>{
@@ -81,6 +82,8 @@ const [tradeNames,setTradeNames]=useState<string[]>(trades);
 const [signupOpen,setSignupOpen]=useState(true);
 async function me(){const d=await api('me');setUser(d.user);setApplication(d.application);return d}
 useEffect(()=>{
+ // Refresh the review only while its status is on screen.
+ if(!['home','apply'].includes(page))return;
  if(!['queued','processing'].includes(application?.automaticReview?.state))return;
  const controller=new AbortController();let running=false;
  const timer=setInterval(async()=>{
@@ -88,7 +91,7 @@ useEffect(()=>{
   try{const data=await api('me',undefined,{signal:controller.signal});if(!controller.signal.aborted){setUser(data.user);setApplication(data.application)}}catch{}finally{running=false}
  },5000);
  return()=>{clearInterval(timer);controller.abort()};
-},[application?.automaticReview?.state]);
+},[application?.automaticReview?.state,page]);
 // The provider's own trade can't be requested; an empty trade means the client chooses.
 function startRequest(trade='',target:{id:string;name:string;trades:string[]}|null=null){setRequestTrade(trade);setRequestTarget(target);if(user)go('create');else{setAuthDestination('create');go('login')}}
 const ownTrades=application&&application.status!=='Rechazada'?tradesOf(application):[];
@@ -129,7 +132,12 @@ async function restoreSession(){
     setSessionState('ready');
   }catch(e){setSessionError(e instanceof Error?e.message:'No se pudo recuperar la sesión.');setSessionState('error')}
 }
-useEffect(()=>{void restoreSession()},[]);
+useEffect(()=>{
+ // Development may replay effects. Bootstrap once per mounted application.
+ if(initialSessionStarted.current)return;
+ initialSessionStarted.current=true;
+ void restoreSession();
+},[]);
 useEffect(()=>{const onPop=()=>{if(sessionState==='ready')void openPath(window.location.pathname,user,application)};window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop)},[user,application,sessionState]);
 function go(p:string,u:any=user,app:any=application){
   // Signed-in people reach their working page as Mi inicio; visitors have no Mi inicio.

@@ -1,4 +1,5 @@
 import type {Db} from 'mongodb';
+import {log} from './logger';
 import {decideProvider} from './provider-decision';
 import {sha256} from './api-context';
 import type {IneEvidence} from './ine-analysis';
@@ -12,8 +13,8 @@ export async function enqueueProviderReview(db:Db,queue:ReviewQueue|undefined,pr
  const generation=control.providerReviewGeneration||0,_id=await sha256(JSON.stringify([provider,document,generation]));
  const jobs=db.collection<ReviewJob>(reviewJobs);
  await jobs.updateOne({_id},{$setOnInsert:{provider,document,generation,state:'queued',created:new Date().toISOString(),attempts:0}},{upsert:true});
- try{await queue.send({job:_id});return true}
- catch{await jobs.updateOne({_id,state:'queued'},{$set:{state:'manual'}});return false}
+ try{await queue.send({job:_id});log.info('revisión automática programada',{providerId:provider,jobId:_id});return true}
+ catch{await jobs.updateOne({_id,state:'queued'},{$set:{state:'manual'}});log.warn('revisión automática requiere atención manual',{providerId:provider,jobId:_id,motivo:'cola_no_disponible'});return false}
 }
 export async function ownReviewState(db:Db,provider:string,document:string){
  const job=await db.collection<ReviewJob>(reviewJobs).findOne({provider,document},{sort:{created:-1}});
@@ -39,6 +40,7 @@ export async function processProviderReview(db:Db,jobId:string,read:(file:{bytes
   if(!file||!bytes||bytes.byteLength>5*1024*1024||!['image/jpeg','image/png','image/webp'].includes(file.mime))throw Error('Document unavailable');
   evidence=await read({bytes:new Uint8Array(bytes),mime:file.mime});
  }catch{
+  log.warn('lectura automática fallida',{providerId:job.provider,jobId,attempt:job.attempts,motivo:'lectura_no_disponible'});
   if(job.attempts<3){await jobs.updateOne({_id:jobId,lease},{$set:{state:'queued'}});return {state:'retry'}}
   evidence=failedEvidence();
  }
@@ -48,6 +50,7 @@ export async function processProviderReview(db:Db,jobId:string,read:(file:{bytes
   return {state:'finished',approved:result?.approved===true};
  }catch(error:any){
   if(error.status===409)return cancel();
+  log.error('revisión automática fallida',{providerId:job.provider,jobId,attempt:job.attempts,error});
   const state=job.attempts>=3?'manual':'queued';
   await jobs.updateOne({_id:jobId,lease},{$set:{state}});
   return {state:state==='queued'?'retry':'manual'};
